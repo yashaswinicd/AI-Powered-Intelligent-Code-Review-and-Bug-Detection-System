@@ -1,10 +1,21 @@
+"""
+Review engine: bug detection, style checks, quality score and ML prediction.
+
+Python files are checked with BugDetector plus the AST review checks below.
+All other files go to LanguageAnalyzer (Tree-sitter).
+
+The ML model may be either:
+  * a scikit-learn Pipeline, which takes raw source code, or
+  * a plain estimator, which needs features from vectorizer.pkl.
+"""
 
 import ast
-import os
+import logging
 import sys
 from pathlib import Path
 
 import joblib
+from sklearn.pipeline import Pipeline
 
 # Project root directory
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -17,6 +28,8 @@ from src.bug_detector import BugDetector
 from src.code_parser import CodeParser
 from src.language_analyzer import LanguageAnalyzer
 
+logger = logging.getLogger(__name__)
+
 
 def resolve_project_path(path_value):
     """Resolve configured paths relative to the project root."""
@@ -28,12 +41,38 @@ def resolve_project_path(path_value):
     return path.resolve()
 
 
-# Use the paths configured in config/settings.py
 MODEL_PATH = resolve_project_path(settings.MODEL_PATH)
-VECTORIZER_PATH = resolve_project_path(settings.VECTORIZER_PATH)
+# settings.py may not define VECTORIZER_PATH, because a Pipeline needs none
+VECTORIZER_PATH = resolve_project_path(
+    getattr(settings, "VECTORIZER_PATH", "models/vectorizer.pkl")
+)
+
+BUG_LABELS = {"1", "true", "bug", "bug detected", "defective"}
+CLEAN_LABELS = {
+    "0", "false", "clean", "code looks clean", "no bug", "no bugs",
+}
+
+SEVERITY_ALIASES = {
+    "critical": "critical",
+    "high": "high",
+    "medium": "medium",
+    "moderate": "medium",
+    "low": "low",
+    "info": "low",
+    "informational": "low",
+}
+SEVERITY_PENALTIES = {"critical": 40, "high": 20, "medium": 8, "low": 2}
+
+# Block statements that add one level of nesting
+NESTED_TYPES = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith,
+)
+MAX_NESTING_DEPTH = 4
 
 
 class ReviewEngine:
+    """Run every review check on one source file."""
+
     def __init__(self):
         self.bug_detector = BugDetector()
         self.code_parser = CodeParser()
@@ -46,53 +85,45 @@ class ReviewEngine:
         self._load_ml_model()
 
     # ---------------------------------------------------------
-    # LOAD ML MODEL
+    # ML MODEL
     # ---------------------------------------------------------
 
     def _load_ml_model(self):
-        """Load the configured model and vectorizer safely."""
+        """Load the model, plus the vectorizer only if the model needs it."""
         if not MODEL_PATH.is_file():
-            print(f"ML model file not found: {MODEL_PATH}")
-            print("Using rule-based analysis.")
-            return
-
-        if not VECTORIZER_PATH.is_file():
-            print(f"Vectorizer file not found: {VECTORIZER_PATH}")
-            print("Using rule-based analysis.")
+            logger.warning("ML model file not found: %s", MODEL_PATH)
             return
 
         try:
             model = joblib.load(MODEL_PATH)
-            vectorizer = joblib.load(VECTORIZER_PATH)
-
-            if not callable(getattr(vectorizer, "transform", None)):
-                raise TypeError(
-                    "The loaded vectorizer has no transform() method."
-                )
 
             if not callable(getattr(model, "predict", None)):
-                raise TypeError(
-                    "The loaded ML model has no predict() method."
-                )
+                raise TypeError("The loaded ML model has no predict() method.")
 
-            self.ml_model = model
-            self.vectorizer = vectorizer
-            self.ml_available = True
+            vectorizer = None
 
-            print(f"ML model loaded: {MODEL_PATH}")
-            print(f"Vectorizer loaded: {VECTORIZER_PATH}")
+            if not isinstance(model, Pipeline):
+                if not VECTORIZER_PATH.is_file():
+                    raise FileNotFoundError(
+                        f"Vectorizer file not found: {VECTORIZER_PATH}"
+                    )
+
+                vectorizer = joblib.load(VECTORIZER_PATH)
+
+                if not callable(getattr(vectorizer, "transform", None)):
+                    raise TypeError(
+                        "The loaded vectorizer has no transform() method."
+                    )
 
         except Exception as exc:
-            self.ml_model = None
-            self.vectorizer = None
-            self.ml_available = False
+            # The app must keep working with rule-based checks only
+            logger.warning("ML model could not be loaded: %s", exc)
+            return
 
-            print(f"ML model could not be loaded: {exc}")
-            print("Using rule-based analysis.")
-
-    # ---------------------------------------------------------
-    # ML PREDICTION
-    # ---------------------------------------------------------
+        self.ml_model = model
+        self.vectorizer = vectorizer
+        self.ml_available = True
+        logger.info("ML model loaded: %s", MODEL_PATH)
 
     def ml_predict(self, code):
         """Return the model prediction, or None if unavailable."""
@@ -100,320 +131,202 @@ class ReviewEngine:
             return None
 
         try:
-            features = self.vectorizer.transform([code])
+            if isinstance(self.ml_model, Pipeline):
+                features = [code]
+            else:
+                features = self.vectorizer.transform([code])
+
             prediction = self.ml_model.predict(features)[0]
 
             confidence = None
+            predict_proba = getattr(self.ml_model, "predict_proba", None)
+            if callable(predict_proba):
+                probabilities = predict_proba(features)[0]
+                confidence = round(float(max(probabilities)) * 100, 2)
 
-            if callable(
-                getattr(self.ml_model, "predict_proba", None)
-            ):
-                probabilities = self.ml_model.predict_proba(features)[0]
-                confidence = round(
-                    float(max(probabilities)) * 100,
-                    2,
-                )
-
-            # Support common numeric and string class labels.
-            normalized_prediction = str(prediction).strip().lower()
-
-            bug_labels = {
-                "1",
-                "true",
-                "bug",
-                "bug detected",
-                "defective",
-            }
-
-            clean_labels = {
-                "0",
-                "false",
-                "clean",
-                "code looks clean",
-                "no bug",
-                "no bugs",
-            }
-
-            if normalized_prediction in bug_labels:
-                has_bug = True
-            elif normalized_prediction in clean_labels:
-                has_bug = False
-            else:
-                # Do not guess when the model uses unknown labels.
-                return {
-                    "prediction": str(prediction),
-                    "confidence": confidence,
-                    "has_bug": None,
-                }
-
-            return {
-                "prediction": (
-                    "Bug Detected" if has_bug else "Code Looks Clean"
-                ),
-                "confidence": confidence,
-                "has_bug": has_bug,
-            }
-
-        except Exception as exc:
-            print(f"ML prediction failed: {exc}")
+        except Exception:
+            logger.exception("ML prediction failed")
             return None
 
+        label = str(prediction).strip().lower()
+
+        if label in BUG_LABELS:
+            result, has_bug = "Bug Detected", True
+        elif label in CLEAN_LABELS:
+            result, has_bug = "Code Looks Clean", False
+        else:
+            # Do not guess when the model uses unknown labels
+            result, has_bug = str(prediction), None
+
+        return {
+            "prediction": result,
+            "confidence": confidence,
+            "has_bug": has_bug,
+        }
+
     # ---------------------------------------------------------
-    # NAMING CONVENTIONS
+    # PYTHON REVIEW CHECKS
     # ---------------------------------------------------------
+
+    @staticmethod
+    def _parse(code):
+        """Return the AST, or None when the code has a syntax error."""
+        try:
+            return ast.parse(code)
+        except SyntaxError:
+            return None
+
+    @staticmethod
+    def _review_issue(kind, line, severity, message, suggestion):
+        return {
+            "type": kind,
+            "line": line,
+            "severity": severity,
+            "message": message,
+            "suggestion": suggestion,
+        }
 
     def check_naming_conventions(self, code):
-        issues = []
+        """Flag camelCase function and variable names."""
+        tree = self._parse(code)
+        if tree is None:
+            return []
 
-        try:
-            tree = ast.parse(code)
-        except SyntaxError:
-            return issues
+        issues = {}
 
         for node in ast.walk(tree):
-            if isinstance(
-                node,
-                (ast.FunctionDef, ast.AsyncFunctionDef),
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name, kind, tail = node.name, "function", node.name
+            elif isinstance(node, ast.Name) and isinstance(
+                node.ctx, ast.Store
             ):
-                name = node.name
+                # A capital first letter alone is allowed for variables
+                name, kind, tail = node.id, "variable", node.id[1:]
+            else:
+                continue
 
-                if (
-                    any(char.isupper() for char in name)
-                    and "_" not in name
-                ):
-                    issues.append({
-                        "type": "Naming Convention",
-                        "line": node.lineno,
-                        "severity": "low",
-                        "message": (
-                            f'Use snake_case instead of camelCase: "{name}"'
-                        ),
-                        "suggestion": (
-                            "Python convention: use snake_case "
-                            "for function names."
-                        ),
-                    })
+            if "_" in name or not any(char.isupper() for char in tail):
+                continue
 
-            elif (
-                isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Store)
-            ):
-                name = node.id
-
-                if (
-                    any(char.isupper() for char in name[1:])
-                    and "_" not in name
-                ):
-                    issues.append({
-                        "type": "Naming Convention",
-                        "line": node.lineno,
-                        "severity": "low",
-                        "message": (
-                            f'Use snake_case instead of camelCase: "{name}"'
-                        ),
-                        "suggestion": (
-                            "Python convention: use snake_case "
-                            "for variable names."
-                        ),
-                    })
-
-        unique = {}
-
-        for issue in issues:
-            key = (
-                issue["type"],
-                issue["line"],
-                issue["message"],
+            message = f'Use snake_case instead of camelCase: "{name}"'
+            # The key removes repeats of the same name on one line
+            issues[(node.lineno, message)] = self._review_issue(
+                "Naming Convention", node.lineno, "low", message,
+                f"Python convention: use snake_case for {kind} names.",
             )
-            unique[key] = issue
 
-        return list(unique.values())
-
-    # ---------------------------------------------------------
-    # MISSING DOCSTRINGS
-    # ---------------------------------------------------------
+        return list(issues.values())
 
     def check_missing_docstrings(self, code):
-        issues = []
+        """Flag functions and classes without a docstring."""
+        tree = self._parse(code)
+        if tree is None:
+            return []
 
-        try:
-            tree = ast.parse(code)
-        except SyntaxError:
-            return issues
-
-        for node in ast.walk(tree):
+        return [
+            self._review_issue(
+                "Missing Docstring", node.lineno, "low",
+                f'"{node.name}" has no docstring.',
+                "Add a docstring explaining its purpose.",
+            )
+            for node in ast.walk(tree)
             if isinstance(
                 node,
-                (
-                    ast.FunctionDef,
-                    ast.AsyncFunctionDef,
-                    ast.ClassDef,
-                ),
-            ):
-                if ast.get_docstring(node) is None:
-                    issues.append({
-                        "type": "Missing Docstring",
-                        "line": node.lineno,
-                        "severity": "low",
-                        "message": f'"{node.name}" has no docstring.',
-                        "suggestion": (
-                            "Add a docstring explaining its purpose."
-                        ),
-                    })
-
-        return issues
-
-    # ---------------------------------------------------------
-    # NESTING / COMPLEXITY
-    # ---------------------------------------------------------
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            )
+            and ast.get_docstring(node) is None
+        ]
 
     def check_complexity(self, code):
+        """Flag blocks nested more than MAX_NESTING_DEPTH levels."""
+        tree = self._parse(code)
+        if tree is None:
+            return []
+
         issues = []
-
-        try:
-            tree = ast.parse(code)
-        except SyntaxError:
-            return issues
-
-        nested_types = (
-            ast.If,
-            ast.For,
-            ast.AsyncFor,
-            ast.While,
-            ast.Try,
-            ast.With,
-            ast.AsyncWith,
-        )
 
         def walk_body(statements, depth=0):
             for node in statements:
-                current_depth = depth
+                current = depth
 
-                if isinstance(node, nested_types):
-                    current_depth = depth + 1
+                if isinstance(node, NESTED_TYPES):
+                    current += 1
 
-                    if current_depth > 4:
-                        issues.append({
-                            "type": "High Complexity",
-                            "line": node.lineno,
-                            "severity": "medium",
-                            "message": (
-                                "Code is deeply nested "
-                                f"(depth: {current_depth})."
-                            ),
-                            "suggestion": (
-                                "Refactor nested blocks into "
-                                "smaller functions."
-                            ),
-                        })
+                    if current > MAX_NESTING_DEPTH:
+                        issues.append(self._review_issue(
+                            "High Complexity", node.lineno, "medium",
+                            f"Code is deeply nested (depth: {current}).",
+                            "Refactor nested blocks into smaller functions.",
+                        ))
 
-                for field_name in (
-                    "body",
-                    "orelse",
-                    "finalbody",
-                ):
-                    child = getattr(node, field_name, None)
-
+                for field in ("body", "orelse", "finalbody"):
+                    child = getattr(node, field, None)
                     if isinstance(child, list):
-                        walk_body(child, current_depth)
+                        walk_body(child, current)
 
                 for handler in getattr(node, "handlers", []):
-                    walk_body(handler.body, current_depth)
+                    walk_body(handler.body, current)
 
         walk_body(tree.body)
         return issues
 
-    # ---------------------------------------------------------
-    # UNUSED IMPORTS
-    # ---------------------------------------------------------
-
     def check_unused_imports(self, code):
-        issues = []
-
-        try:
-            tree = ast.parse(code)
-        except SyntaxError:
-            return issues
+        """Flag imported names that are never read."""
+        tree = self._parse(code)
+        if tree is None:
+            return []
 
         imports = []
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    bound_name = alias.asname or alias.name.split(".")[0]
-                    imports.append((bound_name, node.lineno))
-
+                    name = alias.asname or alias.name.split(".")[0]
+                    imports.append((name, node.lineno))
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name == "*":
-                        continue
+                    if alias.name != "*":
+                        imports.append(
+                            (alias.asname or alias.name, node.lineno)
+                        )
 
-                    bound_name = alias.asname or alias.name
-                    imports.append((bound_name, node.lineno))
-
-        loaded_names = {
+        loaded = {
             node.id
             for node in ast.walk(tree)
-            if isinstance(node, ast.Name)
-            and isinstance(node.ctx, ast.Load)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
         }
 
-        for name, line_number in imports:
-            if name not in loaded_names:
-                issues.append({
-                    "type": "Unused Import",
-                    "line": line_number,
-                    "severity": "low",
-                    "message": f'Import "{name}" may be unused.',
-                    "suggestion": f"Remove the unused import: {name}.",
-                })
-
-        return issues
+        return [
+            self._review_issue(
+                "Unused Import", line, "low",
+                f'Import "{name}" may be unused.',
+                f"Remove the unused import: {name}.",
+            )
+            for name, line in imports
+            if name not in loaded
+        ]
 
     # ---------------------------------------------------------
-    # SEVERITY NORMALIZATION
+    # SCORE AND GRADE
     # ---------------------------------------------------------
 
     @staticmethod
     def normalize_severity(issue):
-        severity = str(
-            issue.get("severity", "low")
-        ).strip().lower()
-
-        aliases = {
-            "critical": "critical",
-            "high": "high",
-            "medium": "medium",
-            "moderate": "medium",
-            "low": "low",
-            "info": "low",
-            "informational": "low",
-        }
-
-        return aliases.get(severity, "low")
-
-    # ---------------------------------------------------------
-    # QUALITY SCORE
-    # ---------------------------------------------------------
+        """Map any severity spelling to critical, high, medium or low."""
+        severity = str(issue.get("severity", "low")).strip().lower()
+        return SEVERITY_ALIASES.get(severity, "low")
 
     def calculate_score(self, all_issues):
-        score = 100
-
-        penalties = {
-            "critical": 40,
-            "high": 20,
-            "medium": 8,
-            "low": 2,
-        }
-
-        for issue in all_issues:
-            severity = self.normalize_severity(issue)
-            score -= penalties[severity]
-
-        return max(0, min(100, score))
+        """Start at 100 and subtract a penalty for each issue."""
+        penalty = sum(
+            SEVERITY_PENALTIES[self.normalize_severity(issue)]
+            for issue in all_issues
+        )
+        return max(0, min(100, 100 - penalty))
 
     @staticmethod
     def calculate_grade(score):
+        """Turn a 0-100 score into a letter grade."""
         if score >= 90:
             return "A - Excellent"
         if score >= 75:
@@ -429,8 +342,8 @@ class ReviewEngine:
     # ---------------------------------------------------------
 
     def review(self, code, filename="code.py"):
+        """Review one file and return the full report."""
         stats = self.code_parser.get_code_stats(code)
-
         is_python = filename.lower().endswith(".py")
 
         if is_python:
@@ -438,44 +351,35 @@ class ReviewEngine:
         else:
             bug_result = self.language_analyzer.detect(code, filename)
 
-        detected_bugs = bug_result.get("bugs", [])
-
         review_issues = []
 
         if is_python:
-            review_issues.extend(
-                self.check_naming_conventions(code)
-            )
-            review_issues.extend(
-                self.check_missing_docstrings(code)
-            )
-            review_issues.extend(
-                self.check_complexity(code)
-            )
-            review_issues.extend(
-                self.check_unused_imports(code)
-            )
+            for check in (
+                self.check_naming_conventions,
+                self.check_missing_docstrings,
+                self.check_complexity,
+                self.check_unused_imports,
+            ):
+                review_issues.extend(check(code))
 
-        all_issues = detected_bugs + review_issues
-
+        all_issues = bug_result.get("bugs", []) + review_issues
         score = self.calculate_score(all_issues)
-        grade = self.calculate_grade(score)
-        ml_result = self.ml_predict(code)
 
         return {
             "filename": filename,
             "stats": stats,
             "score": score,
-            "grade": grade,
+            "grade": self.calculate_grade(score),
             "total_issues": len(all_issues),
             "bugs": bug_result,
             "review_issues": review_issues,
             "all_issues": all_issues,
-            "ml_prediction": ml_result,
+            "ml_prediction": self.ml_predict(code),
         }
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     engine = ReviewEngine()
 
     sample_code = """\
@@ -501,7 +405,4 @@ print(divide(10, 2))
     print("ML available:", engine.ml_available)
 
     if result["ml_prediction"]:
-        print(
-            "ML Prediction:",
-            result["ml_prediction"]["prediction"],
-        )
+        print("ML Prediction:", result["ml_prediction"]["prediction"])

@@ -13,6 +13,7 @@ analysed source) so the fixer can apply and verify it.
 
 import re
 
+from src.language_analyzer import LanguageAnalyzer
 from src.lexer import scan
 from src.language_support import LANGUAGES
 
@@ -959,6 +960,34 @@ def check_review(sc, lang, max_depth=5):
 
 
 # ---------------------------------------------------------------------
+# extra Java rules (Tree-sitter, from language_analyzer)
+# ---------------------------------------------------------------------
+
+# rule type -> category ("style" is listed as a suggestion)
+_JAVA_TREE_RULES = {
+    "Raw Type": "style",
+    "Null Pointer Risk": "bug",
+    "Unused Variable": "style",
+    "Infinite Loop": "bug",
+}
+_tree_analyzer = LanguageAnalyzer()
+
+
+def check_java_tree_rules(sc, lang):
+    if lang != "java":
+        return []
+    found = _tree_analyzer.detect(sc.code, "Main.java")["bugs"]
+    return [
+        make_issue(
+            bug["type"], bug["line"], bug["severity"], bug["message"],
+            bug["suggestion"], column=bug["column"],
+            root_cause=bug["root_cause"],
+            category=_JAVA_TREE_RULES[bug["type"]])
+        for bug in found if bug["type"] in _JAVA_TREE_RULES
+    ]
+
+
+# ---------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------
 
@@ -983,4 +1012,5 @@ def analyze_text(code, lang):
         issues += check_java_string_compare(sc, lang)
         issues += check_dangerous_calls(sc, lang)
         issues += check_unreachable(sc, lang)
+        issues += check_java_tree_rules(sc, lang)
     return issues, sc
