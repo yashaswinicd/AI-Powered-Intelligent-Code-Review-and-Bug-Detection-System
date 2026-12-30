@@ -308,12 +308,25 @@ def fix(code, lang, use_compilers=True, time_budget=25.0, max_rounds=60):
 
 
 def _nearest_line(new_lines, old_lines, line_no):
-    """Best guess for how a changed line looks after the edit."""
-    old = old_lines[line_no - 1] if line_no <= len(old_lines) else ""
-    matcher = difflib.get_close_matches(
-        old, new_lines[max(0, line_no - 3):line_no + 3], n=1, cutoff=0.4)
-    return matcher[0] if matcher else (
-        new_lines[line_no - 1] if line_no <= len(new_lines) else "")
+    """How an original line looks after the edit."""
+    k = line_no - 1
+    if k >= len(old_lines):
+        return ""
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    ops = matcher.get_opcodes()
+    for n, (tag, i1, i2, j1, j2) in enumerate(ops):
+        if not i1 <= k < i2:
+            continue
+        if tag == "equal":
+            j = j1 + k - i1
+            # A line added right below (e.g. inside an empty catch block)
+            if k == i2 - 1 and n + 1 < len(ops) and ops[n + 1][0] == "insert":
+                return "\n".join(new_lines[j:ops[n + 1][4]])
+            return new_lines[j]
+        close = difflib.get_close_matches(
+            old_lines[k], new_lines[j1:j2], n=1, cutoff=0.4)
+        return close[0] if close else "\n".join(new_lines[j1:j2])
+    return ""
 
 
 def unified_diff(original, fixed):
